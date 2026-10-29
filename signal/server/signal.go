@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"time"
 
 	log "github.com/sirupsen/logrus"
@@ -57,6 +58,12 @@ const (
 	sendTimeout = 10 * time.Second
 
 	applicationName = "signal"
+
+	// EnvFlushAfterRegister opts into sending a placeholder frame immediately
+	// after the registration header on ConnectStream, for proxies that buffer
+	// a headers-only stream until a DATA frame follows it. See the comment on
+	// flushAfterRegister's use in ConnectStream for details.
+	EnvFlushAfterRegister = "NB_SIGNAL_FLUSH_AFTER_REGISTER"
 )
 
 var (
@@ -81,6 +88,8 @@ type Server struct {
 	successHeader metadata.MD
 
 	sendTimeout time.Duration
+
+	flushAfterRegister bool
 
 	peerAuth *peerAuth
 }
@@ -115,12 +124,13 @@ func NewServerWithPeerAuth(ctx context.Context, meter metric.Meter, peerAuthCfg 
 	}
 
 	s := &Server{
-		dispatcher:    d,
-		registry:      peer.NewRegistry(appMetrics),
-		metrics:       appMetrics,
-		successHeader: metadata.Pairs(proto.HeaderRegistered, "1"),
-		sendTimeout:   sTimeout,
-		peerAuth:      pa,
+		dispatcher:         d,
+		registry:           peer.NewRegistry(appMetrics),
+		metrics:            appMetrics,
+		successHeader:      metadata.Pairs(proto.HeaderRegistered, "1"),
+		sendTimeout:        sTimeout,
+		flushAfterRegister: flushAfterRegisterFromEnv(),
+		peerAuth:           pa,
 	}
 	s.OnStop(pa.start())
 
@@ -128,6 +138,19 @@ func NewServerWithPeerAuth(ctx context.Context, meter metric.Meter, peerAuthCfg 
 	s.OnStop(stopProfiling)
 
 	return s, nil
+}
+
+func flushAfterRegisterFromEnv() bool {
+	val := os.Getenv(EnvFlushAfterRegister)
+	if val == "" {
+		return false
+	}
+	enabled, err := strconv.ParseBool(val)
+	if err != nil {
+		log.Warnf("failed to parse %s: %v", EnvFlushAfterRegister, err)
+		return false
+	}
+	return enabled
 }
 
 // Stop runs the handlers registered with OnStop.
@@ -214,6 +237,15 @@ func (s *Server) ConnectStream(stream proto.SignalExchange_ConnectStreamServer) 
 	if err != nil {
 		s.metrics.RegistrationFailures.Add(stream.Context(), 1, metric.WithAttributes(attribute.String(labelError, labelErrorFailedHeader)))
 		return err
+	}
+
+	if s.flushAfterRegister {
+		// Some reverse proxies buffer a headers-only stream until a DATA frame
+		// follows it. Send a deliberately invalid placeholder through Peer.Send
+		// so it is serialized with ordinary forwarded messages.
+		if err := p.Send(&proto.EncryptedMessage{Key: "signal-server-flush", RemoteKey: p.Id}); err != nil {
+			log.Debugf("failed to send post-registration flush frame to peer [%s]: %v", p.Id, err)
+		}
 	}
 
 	log.Debugf("peer connected [%s] [streamID %d] [authenticated: %t]", p.Id, p.StreamID, p.Authenticated)
