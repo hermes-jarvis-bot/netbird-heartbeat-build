@@ -83,7 +83,8 @@ func TestConnectStream_FlushAfterRegister_DisabledByDefault(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, s.flushAfterRegister, "flag must default to disabled")
 
-	ctx, cancel := registeredStreamCtx("peer-flush-off")
+	peerID := testPeerKey(t)
+	ctx, cancel := registeredStreamCtx(peerID)
 	stream := &recordingStream{ctx: ctx}
 
 	done := make(chan error, 1)
